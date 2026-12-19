@@ -53,6 +53,10 @@ impl OpenAiClient {
 			.map_err(|_| "SF_OAUTH2_CLIENT_ID env var not set")?;
 		let client_secret = std::env::var("SF_OAUTH2_CLIENT_SECRET")
 			.map_err(|_| "SF_OAUTH2_CLIENT_SECRET env var not set")?;
+		let token_url = &config.openai.oauth2_token_url;
+		if !token_url.starts_with("https://") {
+			return Err(format!("oauth2_token_url must use https: {}", token_url).into());
+		}
 		let agent = AgentBuilder::new()
 			.timeout_connect(Duration::from_secs(5))
 			.timeout(Duration::from_secs(config.openai.timeout_seconds))
@@ -62,7 +66,7 @@ impl OpenAiClient {
 			base_url: config.openai.url.trim_end_matches('/').to_string(),
 			model: config.embedding_model.clone(),
 			max_chars: config.max_embed_chars,
-			token_url: config.openai.oauth2_token_url.clone(),
+			token_url: token_url.clone(),
 			client_id,
 			client_secret,
 			scope: config.openai.oauth2_scope.clone(),

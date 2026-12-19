@@ -1,7 +1,5 @@
 use std::path::PathBuf;
 
-use chrono::Local;
-
 use crate::config::{AppConfig, expand_tilde};
 use crate::db::Database;
 use crate::keys;
@@ -20,7 +18,7 @@ pub fn run(
 	std::fs::create_dir_all(&root)?;
 	let root = std::fs::canonicalize(&root)?;
 	let key = keys::generate_unique(db, &root)?;
-	let created = Local::now().format("%Y-%m-%d").to_string();
+	let created = jiff::Zoned::now().date().to_string();
 
 	let purpose = match purpose {
 		Some(p) => p,

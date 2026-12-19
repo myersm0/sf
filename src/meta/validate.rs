@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 
 use super::DirMeta;
 
@@ -46,8 +46,8 @@ pub fn has_errors(findings: &[Finding]) -> bool {
 }
 
 fn is_iso_date(value: &str) -> bool {
-	NaiveDate::parse_from_str(value, "%Y-%m-%d")
-		.map(|date| date.format("%Y-%m-%d").to_string() == value)
+	Date::strptime("%Y-%m-%d", value)
+		.map(|date| date.to_string() == value)
 		.unwrap_or(false)
 }
 

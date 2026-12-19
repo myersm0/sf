@@ -2,19 +2,20 @@
 name = "sf"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Flat directory manager with semantic search and backup tracking"
 license = "MIT"
 repository = "https://github.com/myersm0/sf"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
 toml = "0.8"
 rand = "0.8"
-chrono = "0.4"
+jiff = "0.2"
 libc = "0.2"
 ureq = { version = "2", features = ["json"] }
 sha2 = "0.10"

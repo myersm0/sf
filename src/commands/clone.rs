@@ -34,6 +34,7 @@ pub fn run(
 
 	let status = Command::new("git")
 		.arg("clone")
+		.arg("--")
 		.arg(url)
 		.arg(&staging)
 		.status()

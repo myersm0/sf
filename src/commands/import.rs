@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use chrono::Local;
-
 use crate::config::{AppConfig, expand_tilde};
 use crate::db::Database;
 use crate::embed;
@@ -104,7 +102,7 @@ fn compose_metadata(
 	};
 
 	Ok(DirMeta {
-		created: Local::now().format("%Y-%m-%d").to_string(),
+		created: jiff::Zoned::now().date().to_string(),
 		purpose,
 		author,
 		tags,

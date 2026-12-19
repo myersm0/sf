@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use rusqlite::{Connection, params};
 use serde_json;
 
@@ -154,7 +154,7 @@ impl Database {
 	}
 
 	pub fn record_visit(&self, key: &str) -> Result<(), Box<dyn std::error::Error>> {
-		let visited_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+		let visited_at = Timestamp::from_second(Timestamp::now().as_second())?.to_string();
 		self.connection.execute(
 			"INSERT INTO visits (key, visited_at) VALUES (?1, ?2)",
 			params![key, visited_at],
