@@ -32,7 +32,7 @@ export PATH="$HOME/.local/bin:$PATH"  # if not already there
 source "$HOME/.local/share/sf/sf.sh"
 ```
 
-The source line loads wrapper functions so that `sf list`, `sf search` and `sf coaccess` can actually cd into the selected directory rather than just printing its path.
+The source line loads wrapper functions so that `sf list` and `sf search` can actually cd into the selected directory rather than just printing its path.
 
 ## How it works
 
@@ -105,7 +105,6 @@ sf search --from="sf"                   # directories renamed from a directory c
 sf search --status=active               # leave out directories marked done or abandoned
 sf sync                                 # (re)embed directories, refresh the cache
 sf sync --force                         # include directories without docs
-sf coaccess a3f1c2                      # show co-access neighbors (NPMI)
 sf roots add /Volumes/Samsung --name samsung-a
 sf roots list                           # every root, and where it is connected
 sf push                                 # back up every directory to every connected drive
@@ -158,12 +157,6 @@ Results are presented as a numbered menu. Type a number to `cd` into the selecte
  go to (q to cancel):
   (!) = no docs; score may be unreliable
 ```
-
-## Co-access
-
-`sf coaccess` uses normalized pointwise mutual information (NPMI) over the visit log to surface directories you tend to visit in the same session. If you frequently switch between `a3f1c2` and `def456`, running `sf coaccess a3f1c2` will suggest `def456`.
-
-Visits are recorded whenever you select a directory through sf's picker.
 
 ## Backup tracking
 
@@ -374,7 +367,6 @@ max_embed_chars = 6000
 min_similarity = 0.5
 max_search_results = 15
 warn_no_docs = true
-coaccess_window = 3
 ```
 
 To use a different config file, name it in the `SF_CONFIG` environment variable. Unlike the default file, a file named this way must exist. This is mainly useful for trying things out against a throwaway registry, in which case the file should set both `contents_path` and `db_path`, since anything it leaves out takes its usual default:
@@ -433,7 +425,7 @@ Add to your `.bashrc`, `.zshrc`, etc.:
 source /path/to/sf/shell/sf.sh
 ```
 
-This wraps `sf list`, `sf search` and `sf coaccess` so that selecting a directory actually `cd`s into it (the raw binary prints the path to stdout; the shell wrapper captures it).
+This wraps `sf list` and `sf search` so that selecting a directory actually `cd`s into it (the raw binary prints the path to stdout; the shell wrapper captures it).
 
 ## Roadmap
 

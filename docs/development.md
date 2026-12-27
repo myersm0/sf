@@ -20,7 +20,6 @@ src/
 │   ├── info.rs          Display metadata for a key
 │   ├── search.rs        Semantic + metadata search, and the full list, with picker
 │   ├── sync.rs          (Re)embed all directories via ollama
-│   ├── coaccess.rs      NPMI co-access scoring over visit log
 │   ├── edit.rs          Edit a key file in $EDITOR, commit, re-embed if changed
 │   ├── push.rs          Back up primaries to connected roots, record replicas
 │   ├── audit.rs         Scan connected roots, record copies, report problems
@@ -53,7 +52,7 @@ src/
 
 ### Data flow
 
-**The three stores.** The registry repo holds what is authoritative: one TOML file per key. The marker in each directory holds only its key. The SQLite database is a cache of the registry, plus embeddings, visits, and where each root was last seen. Commands that change metadata write the registry first and the cache second, so a failure between the two leaves the cache behind, which the next `sf sync` repairs.
+**The three stores.** The registry repo holds what is authoritative: one TOML file per key. The marker in each directory holds only its key. The SQLite database is a cache of the registry, plus embeddings and where each root was last seen. Commands that change metadata write the registry first and the cache second, so a failure between the two leaves the cache behind, which the next `sf sync` repairs.
 
 **Starting a registry:** `sf init` creates a keyed directory in the contents root, makes it a git repository, and commits its first files, among them its own key file and marker. It then sets `registry` in the config through `toml_edit`, so comments there survive. This is the only time sf writes to the config. Unlike other markers, the registry's own is committed, so that a clone of it is still self-identifying.
 
@@ -83,11 +82,9 @@ No embedding happens at import time; `sf sync` picks it up.
 
 **Embedding:** `sf sync` first brings the cache in line with the registry. It drops rows whose key file is gone, then reads every key file, and updates rows that differ. This costs one small file read per key. Uncommitted changes in the registry are mentioned, and read like any others. Reconciliation runs before and independently of the embedding decision, since most fields are not embedding inputs and so never move the content hash. It then gathers text (purpose + README.md or index files), hashes it, and compares against the stored content hash and the recorded backend and model; if any of them changed, it sends the text to the configured backend and stores the resulting f32 vector as a blob in SQLite, stamped with the model that produced it. Directories without docs are skipped unless `--force` is used or `warn_no_docs` is set to false in config; if a directory's docs have vanished since the last sync, its `has_docs` flag is cleared so search marks its score as unreliable.
 
-**Searching:** `sf search "query"` embeds the query via the configured backend, computes cosine similarity against stored embeddings, filters by `min_similarity`, caps at `max_search_results`, and presents the picker. Embeddings whose recorded backend or model differs from the configured one are skipped with a notice (never compared), as are rows with missing or corrupt embeddings. Metadata filters (by, from, since, status, tags) narrow the candidate set before scoring. Selecting a result records a timestamped visit in the `visits` table.
+**Searching:** `sf search "query"` embeds the query via the configured backend, computes cosine similarity against stored embeddings, filters by `min_similarity`, caps at `max_search_results`, and presents the picker. Embeddings whose recorded backend or model differs from the configured one are skipped with a notice (never compared), as are rows with missing or corrupt embeddings. Metadata filters (by, from, since, status, tags) narrow the candidate set before scoring.
 
 **Listing:** `sf list` shows every directory in the cache with the same picker. A bare `sf search` used to do this, and is now a usage error that points to `list`.
-
-**Co-access:** `sf coaccess <key>` reads the visit log, computes NPMI over a sliding window, and surfaces directories frequently visited in the same session as the given key. Neighbors that aren't registered are left out before the list is cut to length, since visits outlive the directories they refer to.
 
 **Editing:** `sf edit <key>` opens a copy of the key's file in `$EDITOR`, validates it on save, commits it, updates the cache, and re-embeds if the content hash changed. The directory itself needn't be reachable; if it isn't, or the embedding backend isn't, re-embedding is left to the next `sf sync`. Unsound metadata is never committed: the user can go back to the editor, and otherwise the edit is discarded.
 
@@ -121,13 +118,12 @@ A Ctrl-C ends sf and the backup command together. What was finished isn't record
 
 ### SQLite schema
 
-The database is a cache. Three tables:
+The database is a cache. Two tables:
 
 - `directories` — key, purpose, tags (JSON), status, created_at, created_by, created_from, embedding (blob), embedding_backend, embedding_model, content_hash, has_docs
 - `root_paths` — the path where each root was last seen, by root ID; a hint that saves searching the drives
-- `visits` — append-only log of keys with UTC RFC 3339 timestamps (`visited_at`; rows predating the column are NULL)
 
-Visits deliberately don't reference `directories`. They are the one thing here that can't be rebuilt, so they outlive a directory's row, including the wholesale clearing of v0.2 rows in the migration to version 6. `created_at` is stored as written, offset and all, and `--since` and the ordering of results compare parsed instants rather than text, which costs a parse per row.
+Nothing here is irreplaceable. If the file is deleted, `sf sync` rebuilds `directories`, and roots on mounted drives are found by searching. Only a root somewhere else, outside `volume_paths`, has to be added again with `sf roots add`. `created_at` is stored as written, offset and all, and `--since` and the ordering of results compare parsed instants rather than text, which costs a parse per row.
 
 The schema is versioned via `PRAGMA user_version`, with migrations applied on startup; a database stamped with a newer version than the binary understands is refused rather than touched. Before the first migration runs, the database is copied beside itself with `VACUUM INTO`, which gives a consistent snapshot whatever the journal mode. The copy is readable only by its owner and named for the version it holds and the time, so no upgrade overwrites an earlier copy. sf never deletes these. Migrations run under the registry's lock. The embedding is stored as little-endian f32 bytes. At the scale of hundreds to low thousands of directories, brute-force cosine similarity over all embeddings is fast enough that no approximate nearest neighbor index is needed.
 
@@ -163,7 +159,7 @@ Search filters follow the same reasoning. `search_directories` takes a `Director
 
 **sf leaves other repositories to their owners.** A marker in a git repository shows up there as untracked. sf used to list it in the clone's `.git/info/exclude`, but that is the user's file, and git's own setting for ignoring a name everywhere does the same for all repositories at once. So the marker is the only thing sf adds to a directory, and the registry is the only repository it changes.
 
-**The registry is one of the directories it tracks.** It has a key, so it can be searched for, visited, and referred to permanently, and several registries can sit side by side with the config naming the one in use. The cache mirrors one registry at a time, so switching takes an `sf sync`, which drops the rows of the previous one.
+**The registry is one of the directories it tracks.** It has a key, so it can be searched for and referred to permanently, and several registries can sit side by side with the config naming the one in use. The cache mirrors one registry at a time, so switching takes an `sf sync`, which drops the rows of the previous one.
 
 **Creating a registry is explicit.** `sf init` could have been implicit in the first `sf new`, but then a missing `registry` setting, or a new machine where the registry should have been cloned from a drive, would quietly start a second, unrelated history.
 
@@ -173,7 +169,7 @@ Search filters follow the same reasoning. `search_directories` takes a `Director
 
 **sf has no opinion on signing.** Commits are made with a plain `git commit` in the registry, so `commit.gpgsign`, hooks and identity come from the user's git configuration, and can be set for the registry alone with `git config` there.
 
-**SQLite over flat files.** The cache stores metadata, embeddings, and visits in a single file. This is simpler than managing multiple flat files and makes filtered queries trivial. The `rusqlite` crate with the `bundled` feature compiles SQLite into the binary, so there are no runtime dependencies.
+**SQLite over flat files.** The cache stores metadata and embeddings in a single file. This is simpler than managing multiple flat files and makes filtered queries trivial. The `rusqlite` crate with the `bundled` feature compiles SQLite into the binary, so there are no runtime dependencies.
 
 **Embedding backends behind a trait.** Commands take a `&dyn EmbeddingClient`, constructed from config in `main`. `sf edit` constructs its own, and only once the edit is committed, so that missing credentials can't get in the way of editing. The ollama backend is the default; the openai backend exists for machines where running ollama isn't approved, and authenticates via OAuth2 client credentials (corporate-gateway style) with the id and secret taken from environment variables and tokens cached in memory. Requests are bounded by explicit connect and overall timeouts so a wedged server fails fast instead of hanging.
 
@@ -193,7 +189,7 @@ Two backends serving the same model name are treated as separate vector spaces. 
 
 **No TUI framework.** The picker uses raw terminal mode directly via libc, same as cdm. This avoids a dependency on ratatui or similar and keeps the interaction model simple: print a numbered list, read a digit, done. Ctrl-C is read as a key like `q` rather than left to end sf, because bash doesn't restore the terminal when a program in a command substitution is killed.
 
-**Visit tracking scoped to sf.** Unlike cdm which hooks into every `cd`, sf only records visits when a directory is selected through its own picker. This keeps the co-access graph focused on intentional navigation rather than incidental directory changes. However, integration with cdm's history is planned as an option (see future directions).
+**No record of visits.** sf used to log the directories picked from its menus, and `sf coaccess` ranked the ones visited together. cdm does the same from every `cd`, so its history is far more complete, and sf left the job to it. The shell function changes directory with plain `cd`, not `builtin cd`, so that a `cd` of the user's own, such as cdm's, sees the jumps made through sf.
 
 **Backups are made by a command in the config.** sf knows which directories there are, where each primary is, and which roots are connected. How to copy them is a matter of taste and circumstance, and what is available differs between machines. Building in restic would tie sf to one program, and a trait with one implementation would be a guess at what others need. A command and an exit code are enough for `push`, and lines of keys and times for `list`. The price is that sf can't explain a failure beyond passing on what the program printed. The commands are in the config rather than in the registry because they belong to the machine.
 
@@ -221,7 +217,7 @@ cargo build --release
 cargo test
 ```
 
-Unit tests live alongside the modules they cover: NPMI co-access semantics, cosine similarity, text truncation and the embedding byte codec, metadata parsing, and database behavior (migrations, filters, model-currency rules) against in-memory SQLite.
+Unit tests live alongside the modules they cover: cosine similarity, text truncation and the embedding byte codec, metadata parsing, and database behavior (migrations, filters, model-currency rules) against in-memory SQLite.
 
 End-to-end tests are in `tests/cli.rs`. Each runs the real binary against its own throwaway registry, named through `SF_CONFIG`, with git's configuration isolated from the machine's, and a fake ollama server on a local port, which embeds a text as its word counts and records what it was sent. The binary is run without a controlling terminal, so the picker prints its list and returns instead of waiting for a key; selecting from the picker is still only tested by hand. Backups are made by a small shell script that copies directories, so neither restic nor `jq` is needed.
 
@@ -244,16 +240,12 @@ The workflows use only GitHub's own actions, each pinned to a full commit SHA, s
 
 ## Future directions
 
-**Topic modeling.** Clustering directories by embedding similarity to discover emergent groupings. Two complementary signals: semantic clustering (HDBSCAN over embedding vectors) and behavioral clustering (community detection over the NPMI co-access graph). Could surface as `sf topics`, or as search boosting within clusters, or as tag suggestions.
+**Topic modeling.** Clustering directories by embedding similarity to discover emergent groupings. One way is HDBSCAN over the embedding vectors. Could surface as `sf topics`, or as search boosting within clusters, or as tag suggestions.
 
 **Multi-resolution embeddings for topic modeling.** The primary embedding (purpose + README, truncated) is optimized for search. Additional documents listed in the `index` field could feed separate embeddings used only for clustering — a directory becomes a cloud of points in embedding space. Two directories whose primary embeddings are distant might share document-level embeddings that link them in topic space.
 
-**Co-access via cdm history.** Read `~/.cd_history` from cdm, filter to paths matching managed directories, normalize paths across drives to the same key, and feed into NPMI computation. Config option: `coaccess_source = "cdm" | "sf" | "both"`. Advantages: ~2 years of existing history; path normalization across mount points (sf knows that `~/contents/abc123` and `/Volumes/drive/contents/abc123` are the same key).
-
-**Variable co-access windows.** The current NPMI uses a fixed small window (default 3) for workflow neighbors. A larger window (50-100) would capture temporal co-occurrence — directories developed during the same period. Could be exposed as `sf coaccess <key> --wide`.
-
 **Hybrid search.** Combining semantic search with literal substring matching on the purpose field. Catches cases where the embedding model doesn't recognize domain-specific terms but the word appears verbatim in metadata.
 
-**Maturity/health scoring.** Automatically distinguish active projects from abandoned ones. Signals: doc completeness, file modification recency, git commit activity, co-access recency. Could surface in `sf info` or as a search filter (`sf search --active`).
+**Maturity/health scoring.** Automatically distinguish active projects from abandoned ones. Signals: doc completeness, file modification recency, git commit activity. Could surface in `sf info` or as a search filter (`sf search --active`).
 
 **Query caching.** Cache recent query embeddings in SQLite to avoid hitting ollama on repeated searches. Low priority — cold start is ~2 seconds (model reload), subsequent queries are fast.

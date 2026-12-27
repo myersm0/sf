@@ -4,7 +4,6 @@ pub mod new;
 pub mod info;
 pub mod search;
 pub mod sync;
-pub mod coaccess;
 pub mod import;
 pub mod reserve;
 pub mod roots;

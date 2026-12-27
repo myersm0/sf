@@ -19,7 +19,6 @@ fn pick(
 		let dir_path = context.locator.find_key(&selected_key)
 			.ok_or_else(|| format!("no accessible location for {}", selected_key))?;
 		println!("{}", dir_path.display());
-		context.db.record_visit(&selected_key)?;
 	}
 	Ok(())
 }

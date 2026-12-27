@@ -11,7 +11,7 @@ use crate::embed::EmbeddingIdentity;
 use crate::meta::{self, DirMeta, Status};
 
 #[allow(non_upper_case_globals)]
-const current_schema_version: i32 = 7;
+const current_schema_version: i32 = 8;
 
 pub struct Database {
 	connection: Connection,
@@ -66,6 +66,9 @@ impl Database {
 		}
 		if version < 7 {
 			self.migrate_to_version_7()?;
+		}
+		if version < 8 {
+			self.migrate_to_version_8()?;
 		}
 		Ok(())
 	}
@@ -162,19 +165,9 @@ impl Database {
 		Ok(())
 	}
 
-	// directories and locations come back from the registry repo, but visits exist only here
 	fn migrate_to_version_6(&self) -> Result<(), Box<dyn std::error::Error>> {
 		self.connection.execute_batch(
 			"BEGIN;
-
-			ALTER TABLE visits RENAME TO old_visits;
-			CREATE TABLE visits (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				key TEXT NOT NULL,
-				visited_at TEXT
-			);
-			INSERT INTO visits (id, key, visited_at) SELECT id, key, visited_at FROM old_visits;
-			DROP TABLE old_visits;
 
 			DROP TABLE locations;
 			CREATE TABLE locations (
@@ -214,6 +207,16 @@ impl Database {
 				path TEXT NOT NULL
 			);
 			PRAGMA user_version = 7;
+			COMMIT;"
+		)?;
+		Ok(())
+	}
+
+	fn migrate_to_version_8(&self) -> Result<(), Box<dyn std::error::Error>> {
+		self.connection.execute_batch(
+			"BEGIN;
+			DROP TABLE visits;
+			PRAGMA user_version = 8;
 			COMMIT;"
 		)?;
 		Ok(())
@@ -275,15 +278,6 @@ impl Database {
 		Ok(paths)
 	}
 
-	pub fn record_visit(&self, key: &str) -> Result<(), Box<dyn std::error::Error>> {
-		let visited_at = Timestamp::from_second(Timestamp::now().as_second())?.to_string();
-		self.connection.execute(
-			"INSERT INTO visits (key, visited_at) VALUES (?1, ?2)",
-			params![key, visited_at],
-		)?;
-		Ok(())
-	}
-
 	pub fn get_directory(&self, key: &str) -> Result<Option<DirectoryRow>, Box<dyn std::error::Error>> {
 		let mut statement = self.connection.prepare(
 			&format!("SELECT {} FROM directories WHERE key = ?1", row_columns)
@@ -293,16 +287,6 @@ impl Database {
 			Some(row) => Ok(Some(row?)),
 			None => Ok(None),
 		}
-	}
-
-	pub fn get_visits(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-		let mut statement = self.connection.prepare(
-			"SELECT key FROM visits ORDER BY id"
-		)?;
-		let keys = statement.query_map([], |row| {
-			row.get::<_, String>(0)
-		})?.collect::<Result<Vec<_>, _>>()?;
-		Ok(keys)
 	}
 
 	pub fn search_directories(
@@ -562,11 +546,10 @@ mod tests {
 			"INSERT INTO directories (key, created, purpose, author) VALUES ('abc123', '2026-01-01', 'p', 'm')",
 			[],
 		).unwrap();
-		db.connection.execute("INSERT INTO visits (key) VALUES ('abc123')", []).unwrap();
 		db.initialize().unwrap();
 		db.initialize().unwrap();
 		assert!(db.get_all_directories().unwrap().is_empty());
-		assert_eq!(db.get_visits().unwrap(), ["abc123"]);
+		assert!(!db.column_exists("visits", "key").unwrap());
 
 		let backups = backups_beside(&path);
 		assert_eq!(backups.len(), 1);
@@ -712,34 +695,12 @@ mod tests {
 	}
 
 	#[test]
-	fn removing_a_directory_keeps_its_visits() {
-		let db = test_db();
-		db.upsert_directory("abc123", &meta("2026-01-01", "p", "a", &[])).unwrap();
-		db.record_visit("abc123").unwrap();
-		db.remove_directory("abc123").unwrap();
-		assert!(db.get_directory("abc123").unwrap().is_none());
-		assert_eq!(db.get_visits().unwrap(), ["abc123"]);
-	}
-
-	#[test]
 	fn upserting_again_keeps_the_embedding() {
 		let db = test_db();
 		db.upsert_directory("abc123", &meta("2026-01-01", "p", "a", &[])).unwrap();
 		db.set_embedding("abc123", &[1, 2, 3, 4], &identity("ollama", "m"), "h", true).unwrap();
 		db.upsert_directory("abc123", &meta("2026-01-01", "q", "a", &[])).unwrap();
 		assert_eq!(db.get_embedding("abc123").unwrap().unwrap().bytes, [1, 2, 3, 4]);
-	}
-
-	#[test]
-	fn visits_carry_utc_timestamps() {
-		let db = test_db();
-		db.upsert_directory("abc123", &meta("2026-01-01", "p", "a", &[])).unwrap();
-		db.record_visit("abc123").unwrap();
-		let visited_at: String = db.connection
-			.query_row("SELECT visited_at FROM visits", [], |row| row.get(0))
-			.unwrap();
-		assert!(visited_at.contains('T'));
-		assert!(visited_at.ends_with('Z'));
 	}
 
 	#[test]

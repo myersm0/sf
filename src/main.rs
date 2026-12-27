@@ -85,13 +85,6 @@ enum Commands {
 		#[arg(long)]
 		status: Option<Status>,
 	},
-	/// Show co-access neighbors of a key (NPMI)
-	Coaccess {
-		#[arg(value_parser = keys::parse)]
-		key: String,
-		#[arg(short, long, default_value_t = 15)]
-		number: usize,
-	},
 	/// Back up directories to connected roots, using the command in the config
 	Push {
 		/// Defaults to every registered directory
@@ -251,9 +244,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 				query,
 				&filter,
 			)?;
-		}
-		Commands::Coaccess { key, number } => {
-			commands::coaccess::run(context, &key, number)?;
 		}
 		Commands::Push { key, root } => {
 			commands::push::run(context, key.as_deref(), root.as_deref())?;

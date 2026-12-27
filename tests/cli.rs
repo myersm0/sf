@@ -1469,22 +1469,6 @@ fn an_edit_succeeds_without_embedding_credentials() {
 }
 
 #[test]
-fn unregistered_neighbors_do_not_crowd_out_registered_ones() {
-	let sandbox = Sandbox::new();
-	sandbox.import("aaaaaa", "tide tables");
-	sandbox.import("bbbbbb", "star charts");
-	let cache = rusqlite::Connection::open(sandbox.db_path()).unwrap();
-	for key in [
-		"aaaaaa", "cccccc", "aaaaaa", "cccccc", "aaaaaa", "cccccc", "aaaaaa", "bbbbbb",
-		"dddddd", "eeeeee", "ffffff", "dddddd", "eeeeee", "ffffff", "dddddd", "eeeeee",
-	] {
-		cache.execute("INSERT INTO visits (key) VALUES (?1)", [key]).unwrap();
-	}
-	let listed = sandbox.sf(&["coaccess", "aaaaaa", "--number", "1"]).succeeded();
-	assert!(listed.stderr.contains("1) bbbbbb"), "stderr:\n{}", listed.stderr);
-}
-
-#[test]
 fn a_registry_written_by_a_later_version_still_works() {
 	let sandbox = sandbox_with_backups();
 	sandbox.import("aaaaaa", "tide tables");
@@ -1546,4 +1530,8 @@ fn the_shell_function_only_changes_to_directories() {
 	let program = write_script(&sandbox, "bin/sf", &format!("echo '{}'", picked.display()));
 	let moved = in_bash(&sandbox, &program, "sf list && pwd").succeeded();
 	assert_eq!(moved.stdout.trim(), picked.to_str().unwrap());
+
+	let overridden = "cd() { echo \"mine: $1\"; }; sf list";
+	let moved = in_bash(&sandbox, &program, overridden).succeeded();
+	assert_eq!(moved.stdout.trim(), format!("mine: {}", picked.display()));
 }
