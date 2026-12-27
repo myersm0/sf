@@ -27,29 +27,53 @@ detect_platform() {
 	echo "sf-${os}-${arch}"
 }
 
+download() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL "$1" -o "$2"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -qO "$2" "$1"
+	else
+		err "Neither curl nor wget found."
+	fi
+}
+
+sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum < "$1" | cut -d " " -f 1
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 < "$1" | cut -d " " -f 1
+	else
+		err "Neither sha256sum nor shasum found, so the download can't be verified."
+	fi
+}
+
 main() {
 	artifact="$(detect_platform)"
 	info "Detected platform: ${artifact}"
 
-	url="https://github.com/${REPO}/releases/latest/download/${artifact}.tar.gz"
-	info "Downloading ${url}..."
+	release="https://github.com/${REPO}/releases/latest/download"
+	info "Downloading ${release}/${artifact}.tar.gz..."
 
 	tmpdir="$(mktemp -d)"
 	trap 'rm -rf "$tmpdir"' EXIT
 
-	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL "$url" -o "${tmpdir}/sf.tar.gz"
-	elif command -v wget >/dev/null 2>&1; then
-		wget -qO "${tmpdir}/sf.tar.gz" "$url"
-	else
-		err "Neither curl nor wget found."
+	download "${release}/${artifact}.tar.gz" "${tmpdir}/sf.tar.gz"
+	download "${release}/SHA256SUMS" "${tmpdir}/SHA256SUMS"
+
+	expected="$(awk -v name="${artifact}.tar.gz" '$2 == name { print $1 }' "${tmpdir}/SHA256SUMS")"
+	actual="$(sha256 "${tmpdir}/sf.tar.gz")"
+	if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+		err "The checksum of ${artifact}.tar.gz is not the published one, so nothing was installed."
 	fi
+	info "Verified the checksum"
 
 	tar xzf "${tmpdir}/sf.tar.gz" -C "$tmpdir"
 
 	mkdir -p "$BIN_DIR" "$SHARE_DIR"
-	cp "${tmpdir}/${artifact}" "${BIN_DIR}/sf"
-	chmod +x "${BIN_DIR}/sf"
+	# moved into place, since macOS kills a signed program that was overwritten
+	cp "${tmpdir}/${artifact}" "${BIN_DIR}/.sf.new"
+	chmod +x "${BIN_DIR}/.sf.new"
+	mv -f "${BIN_DIR}/.sf.new" "${BIN_DIR}/sf"
 	info "Installed binary to ${BIN_DIR}/sf"
 
 	if [ -f "${tmpdir}/shell/sf.sh" ]; then

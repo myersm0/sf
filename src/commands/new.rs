@@ -1,73 +1,38 @@
 use std::path::PathBuf;
 
-use crate::config::{AppConfig, expand_tilde};
-use crate::db::Database;
+use crate::commands::fields::Fields;
+use crate::commands::Context;
+use crate::config::expand_tilde;
 use crate::keys;
-use crate::meta::DirMeta;
-use crate::prompt;
+use crate::marker;
 
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
-	purpose: Option<String>,
-	author: Option<String>,
-	tags: Option<Vec<String>>,
+	context: Context,
+	fields: Fields,
 	path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	let Context { registry, db, locator, config } = context;
+	registry.require_ready()?;
+	let mut meta = fields.compose(config, None)?;
+
 	let root = expand_tilde(&path.unwrap_or_else(|| config.contents_path.clone()));
-	std::fs::create_dir_all(&root)?;
-	let root = std::fs::canonicalize(&root)?;
-	let key = keys::generate_unique(db, &root)?;
-	let created = jiff::Zoned::now().date().to_string();
-
-	let purpose = match purpose {
-		Some(p) => p,
-		None => {
-			let p = prompt::ask("purpose")?;
-			if p.is_empty() {
-				return Err("purpose is required".into());
-			}
-			p
-		}
-	};
-
-	let author = match author.or_else(|| config.resolve_author()) {
-		Some(author) => author,
-		None => prompt::ask("author")?,
-	};
-
-	let tags = match tags {
-		Some(tags) => tags,
-		None => {
-			let input = prompt::ask("tags (comma-separated)")?;
-			if input.is_empty() {
-				Vec::new()
-			} else {
-				input.split(',').map(|s| s.trim().to_string()).collect()
-			}
-		}
-	};
-
+	let root = std::fs::canonicalize(&root)
+		.map_err(|error| format!("{}: {}", root.display(), error))?;
+	meta.primary = Some(locator.require_name_at(&root)?.to_string());
+	let key = keys::generate_unique(registry, &root)?;
 	let dir_path = root.join(&key);
-	std::fs::create_dir_all(&dir_path)?;
+	std::fs::create_dir(&dir_path)?;
+	let registered = marker::write(&dir_path, &key)
+		.and_then(|()| registry.insert("new", &key, &toml::to_string(&meta)?));
+	if let Err(error) = registered {
+		std::fs::remove_dir_all(&dir_path)?;
+		return Err(error);
+	}
 
-	let meta = DirMeta {
-		created: created.clone(),
-		purpose: purpose.clone(),
-		author: author.clone(),
-		tags: tags.clone(),
-		index: Vec::new(),
-		source_name: None,
-		extra: serde_json::Map::new(),
-	};
-	meta.save(&dir_path, &config.meta_filenames)?;
-
-	db.insert_directory(&key, &meta)?;
-	let location = root.to_string_lossy().to_string();
-	db.add_location(&key, &location)?;
+	db.upsert_directory(&key, &meta)?;
 
 	println!("{}", dir_path.display());
-	eprintln!("created {} ({})", key, purpose);
+	eprintln!("created {} ({})", key, meta.purpose);
 
 	Ok(())
 }

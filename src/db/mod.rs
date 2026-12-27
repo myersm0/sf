@@ -1,3 +1,3 @@
 mod schema;
 
-pub use schema::Database;
+pub use schema::{Database, DirectoryFilter};

@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::commands::import;
-use crate::config::AppConfig;
-use crate::db::Database;
+use crate::commands::fields::Fields;
+use crate::commands::import::{self, Origin};
+use crate::commands::Context;
 
 fn repository_name(url: &str) -> Option<String> {
 	let trimmed = url.trim_end_matches('/');
@@ -17,16 +17,17 @@ fn repository_name(url: &str) -> Option<String> {
 }
 
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
+	context: Context,
 	url: &str,
+	fields: Fields,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	let Context { registry, locator, .. } = context;
+	registry.require_ready()?;
 	let name = repository_name(url)
 		.ok_or_else(|| format!("cannot tell a repository name from {}", url))?;
 
-	let root = &config.contents_path;
-	std::fs::create_dir_all(root)?;
-	let root = std::fs::canonicalize(root)?;
+	let root = locator.contents_path.clone();
+	locator.require_name_at(&root)?;
 	let staging: PathBuf = root.join(format!(".sf-clone-{}", std::process::id()));
 	if staging.exists() {
 		return Err(format!("staging path {} already exists", staging.display()).into());
@@ -44,9 +45,8 @@ pub fn run(
 		return Err(format!("git clone failed for {}", url).into());
 	}
 
-	match import::adopt(db, config, &staging, Some(&name), true) {
-		Ok(Some(_)) => Ok(()),
-		Ok(None) => Ok(()),
+	match import::adopt(context, &staging, Origin::Cloned(&name), fields, true) {
+		Ok(()) => Ok(()),
 		Err(error) => {
 			let resting = park(&root, &name, &staging);
 			eprintln!("the clone succeeded but could not be registered");

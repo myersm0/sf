@@ -3,7 +3,7 @@ mod ollama;
 mod openai;
 mod similarity;
 
-pub use content::{find_readme, gather_text, compute_content_hash, GatheredContent};
+pub use content::{read_readme, gather_text, compute_content_hash};
 pub use similarity::cosine_similarity;
 
 use crate::config::{AppConfig, EmbeddingBackend};

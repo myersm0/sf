@@ -1,11 +1,22 @@
 use std::path::{Path, PathBuf};
 
+use toml::value::Datetime;
+
+use crate::commands::fields::{require, Fields};
+use crate::commands::Context;
 use crate::config::{AppConfig, expand_tilde};
-use crate::db::Database;
 use crate::embed;
 use crate::keys;
-use crate::meta::{validate, DirMeta};
+use crate::marker;
+use crate::meta::validate;
 use crate::prompt;
+use crate::registry::Registry;
+use crate::roots::Locator;
+
+pub enum Origin<'a> {
+	Existing { at: Option<Datetime> },
+	Cloned(&'a str),
+}
 
 fn locate(
 	config: &AppConfig,
@@ -44,188 +55,184 @@ fn first_paragraph(text: &str) -> Option<String> {
 }
 
 fn describe(dir: &Path) -> Option<String> {
-	let readme = embed::find_readme(dir)?;
-	let text = std::fs::read_to_string(readme).ok()?;
-	first_paragraph(&text)
+	first_paragraph(&embed::read_readme(dir)?)
 }
 
-fn read_metadata(
-	dir: &Path,
-	config: &AppConfig,
-) -> Result<Option<DirMeta>, Box<dyn std::error::Error>> {
-	if DirMeta::find_meta_path(dir, &config.meta_filenames).is_none() {
-		return Ok(None);
-	}
-	let meta = DirMeta::load(dir, &config.meta_filenames)
-		.map_err(|error| format!("{}: {}", dir.display(), error))?;
-	Ok(Some(meta))
-}
-
-fn report(findings: &[validate::Finding]) -> Result<(), Box<dyn std::error::Error>> {
-	for finding in findings {
-		eprintln!("  {}: {}", finding.severity.label(), finding.message);
-	}
-	if validate::has_errors(findings) {
-		return Err("metadata has errors; fix them and try again".into());
-	}
-	Ok(())
-}
-
-fn compose_metadata(
-	config: &AppConfig,
-	dir: &Path,
+fn register_copy(
+	registry: &Registry,
+	locator: &Locator,
+	dir_path: &Path,
+	root: &Path,
 	name: &str,
-) -> Result<DirMeta, Box<dyn std::error::Error>> {
-	if !prompt::is_interactive() {
+) -> Result<bool, Box<dyn std::error::Error>> {
+	let marked_key = marker::read_key(dir_path)?;
+	if let Some(key) = marked_key.filter(|key| registry.contains(key)) {
+		if !name.eq_ignore_ascii_case(&key) {
+			return Err(format!(
+				"{} is marked as {}; rename it back to {} to register it",
+				dir_path.display(), key, key,
+			).into());
+		}
+		let root_name = locator.require_name_at(root)?;
+		let recorded = registry.record_found(
+			"import",
+			&[(key.clone(), root_name.to_string())],
+			locator.name_at(&locator.contents_path)?,
+		)?;
+		if recorded.is_empty() {
+			eprintln!("{} is already recorded as being on {}", key, root_name);
+		} else {
+			eprintln!("recorded that {} is also on {}", key, root_name);
+		}
+		return Ok(true);
+	}
+
+	let Some(key) = keys::normalize(name).filter(|key| registry.contains(key)) else {
+		return Ok(false);
+	};
+	let root_name = locator.require_name_at(root)?;
+	if registry.load(&key)?.primary.as_deref() != Some(root_name) {
 		return Err(format!(
-			"no metadata file in {}, and stdin is not a terminal to prompt for one",
-			dir.display(),
+			"{} is already registered, and {} has no marker to show that it is a copy of the registered directory rather than an older version",
+			key, dir_path.display(),
 		).into());
 	}
-
-	let suggestion = describe(dir).unwrap_or_else(|| name.to_string());
-	let purpose = prompt::ask_with_default("purpose", embed::truncate_text(&suggestion, 200))?;
-	if purpose.trim().is_empty() {
-		return Err("purpose is required".into());
-	}
-
-	let author = match config.resolve_author() {
-		Some(author) => author,
-		None => prompt::ask("author")?,
-	};
-
-	let entered = prompt::ask("tags (comma-separated)")?;
-	let tags = if entered.is_empty() {
-		Vec::new()
-	} else {
-		entered.split(',').map(|tag| tag.trim().to_string()).collect()
-	};
-
-	Ok(DirMeta {
-		created: jiff::Zoned::now().date().to_string(),
-		purpose,
-		author,
-		tags,
-		index: Vec::new(),
-		source_name: None,
-		extra: serde_json::Map::new(),
-	})
-}
-
-fn register_location(
-	db: &Database,
-	key: &str,
-	root: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-	let location = root.to_string_lossy().to_string();
-	if db.get_locations(key)?.contains(&location) {
-		eprintln!("{} is already registered at {}", key, location);
-		return Ok(());
-	}
-	db.add_location(key, &location)?;
-	eprintln!("registered another location for {}: {}", key, location);
-	Ok(())
+	marker::write(dir_path, &key)?;
+	eprintln!("restored the marker in {}", dir_path.display());
+	Ok(true)
 }
 
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
+	context: Context,
 	target: &str,
 	path: Option<PathBuf>,
+	fields: Fields,
+	at: Option<Datetime>,
 	force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	let Context { registry, locator, config, .. } = context;
+	registry.require_ready()?;
 	let dir_path = locate(config, target, path)?;
-	let name = dir_path.file_name()
-		.map(|name| name.to_string_lossy().to_string())
-		.ok_or_else(|| format!("{} has no directory name", dir_path.display()))?;
-
-	if keys::is_valid(&name) && db.key_exists(&name)? {
-		let root = dir_path.parent()
-			.ok_or_else(|| format!("{} has no parent directory", dir_path.display()))?;
-		return register_location(db, &name, root);
+	let (root, name) = split(&dir_path)?;
+	if !register_copy(registry, locator, &dir_path, &root, &name)? {
+		adopt(context, &dir_path, Origin::Existing { at }, fields, force)?;
 	}
-
-	adopt(db, config, &dir_path, None, force)?;
 	Ok(())
 }
 
-pub fn adopt(
-	db: &Database,
-	config: &AppConfig,
-	dir_path: &Path,
-	source: Option<&str>,
-	force: bool,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
+fn split(dir_path: &Path) -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
 	let root = dir_path.parent()
-		.ok_or_else(|| format!("{} has no parent directory", dir_path.display()))?
-		.to_path_buf();
+		.ok_or_else(|| format!("{} has no parent directory", dir_path.display()))?;
 	let name = dir_path.file_name()
-		.map(|name| name.to_string_lossy().to_string())
 		.ok_or_else(|| format!("{} has no directory name", dir_path.display()))?;
-	let source_name = source.unwrap_or(&name).to_string();
+	Ok((root.to_path_buf(), name.to_string_lossy().to_string()))
+}
 
-	let found = read_metadata(dir_path, config)?;
-	let was_absent = found.is_none();
-	if let Some(meta) = &found {
-		report(&validate::check_in_directory(meta, dir_path))?;
+fn is_same_directory(a: &Path, b: &Path) -> bool {
+	matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn place(
+	registry: &Registry,
+	command: &'static str,
+	from: &Path,
+	to: &Path,
+	key: &str,
+	text: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+	if from != to {
+		if to.exists() && !is_same_directory(from, to) {
+			return Err(format!("{} already exists", to.display()).into());
+		}
+		std::fs::rename(from, to)?;
+	}
+	let had_marker = marker::read_key(to)?.is_some();
+	let placed = if had_marker { Ok(()) } else { marker::write(to, key) }
+		.and_then(|()| registry.insert(command, key, text));
+	if placed.is_err() {
+		if !had_marker {
+			let _ = marker::remove(to);
+		}
+		if from != to {
+			std::fs::rename(to, from)?;
+		}
+	}
+	placed
+}
+
+fn settle_date(at: Option<Datetime>) -> Result<Datetime, Box<dyn std::error::Error>> {
+	if let Some(at) = at {
+		return Ok(at);
+	}
+	let today = jiff::Zoned::now().date().to_string();
+	let answer = require("at", "created on", Some(&today))?;
+	Ok(answer.parse().map_err(|_| format!("`{}` is not a date such as {}", answer, today))?)
+}
+
+pub fn adopt(
+	context: Context,
+	dir_path: &Path,
+	origin: Origin,
+	fields: Fields,
+	force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+	let Context { registry, db, locator, config } = context;
+	let (root, name) = split(dir_path)?;
+	let root_name = locator.require_name_at(&root)?;
+	let own_key = keys::normalize(&name);
+
+	let marked_key = marker::read_key(dir_path)?;
+	if let Some(marked_key) = marked_key.filter(|key| own_key.as_ref() != Some(key)) {
+		return Err(format!(
+			"{} already carries a marker, for key {}", dir_path.display(), marked_key,
+		).into());
 	}
 
-	let contents_root = std::fs::canonicalize(&config.contents_path)
-		.unwrap_or_else(|_| config.contents_path.clone());
-
-	let fresh_key = if keys::is_valid(&name) {
-		None
-	} else {
-		if root != contents_root {
+	let former_name = match origin {
+		Origin::Cloned(name) => Some(name.to_string()),
+		Origin::Existing { .. } => own_key.is_none().then(|| name.clone()),
+	};
+	let key = match own_key {
+		Some(key) => key,
+		None => keys::generate_unique(registry, &root)?,
+	};
+	let final_path = root.join(&key);
+	if name != key {
+		if root != locator.contents_path {
 			return Err(format!(
 				"{} is not named with a key, and sf only renames inside the contents root ({}); move it there first",
-				dir_path.display(), contents_root.display(),
+				dir_path.display(), locator.contents_path.display(),
 			).into());
 		}
-		let key = keys::generate_unique(db, &root)?;
-		let question = format!("rename {} to {} and register it?", source_name, key);
+		let question = format!("rename {} to {} and register it?", name, key);
 		if !force && !prompt::confirm_default_no(&question)? {
 			eprintln!("cancelled");
-			return Ok(None);
+			return Ok(());
 		}
-		Some(key)
-	};
-
-	let mut meta = match found {
-		Some(meta) => meta,
-		None => compose_metadata(config, dir_path, &source_name)?,
-	};
-
-	let intended_source = if fresh_key.is_some() || source.is_some() {
-		Some(source_name.clone())
-	} else {
-		meta.source_name.clone()
-	};
-	let source_changed = meta.source_name != intended_source;
-	meta.source_name = intended_source;
-
-	let (key, final_path) = match &fresh_key {
-		Some(key) => {
-			let renamed_path = root.join(key);
-			std::fs::rename(dir_path, &renamed_path)?;
-			(key.clone(), renamed_path)
-		}
-		None => (name.clone(), dir_path.to_path_buf()),
-	};
-
-	if source_changed || was_absent {
-		meta.save(&final_path, &config.meta_filenames)?;
 	}
 
-	db.insert_directory(&key, &meta)?;
-	db.add_location(&key, &root.to_string_lossy())?;
+	let description = describe(dir_path).or_else(|| former_name.clone());
+	let suggested_purpose = description.as_deref().map(|text| embed::truncate_text(text, 200));
+	let mut meta = fields.compose(config, suggested_purpose)?;
+	let command = match origin {
+		Origin::Cloned(_) => "clone",
+		Origin::Existing { at } => {
+			meta.created.at = settle_date(at)?;
+			"import"
+		}
+	};
+	meta.created.from = former_name;
+	meta.primary = Some(root_name.to_string());
+	validate::require_sound(&validate::check(&meta))?;
 
-	match &fresh_key {
-		Some(_) => eprintln!("imported {} as {} ({})", source_name, key, meta.purpose),
+	place(registry, command, dir_path, &final_path, &key, &toml::to_string(&meta)?)?;
+	db.upsert_directory(&key, &meta)?;
+
+	match &meta.created.from {
+		Some(name) => eprintln!("imported {} as {} ({})", name, key, meta.purpose),
 		None => eprintln!("imported {} ({})", key, meta.purpose),
 	}
-
-	Ok(Some(key))
+	Ok(())
 }
 
 #[cfg(test)]

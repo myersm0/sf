@@ -1,71 +1,129 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::AppConfig;
-use crate::db::Database;
-use crate::embed::{self, EmbeddingClient, EmbeddingIdentity};
-use crate::meta::DirMeta;
+use crate::commands::Context;
+use crate::embed::{self, EmbeddingIdentity};
+use crate::meta::{validate, DirMeta};
 use crate::prompt;
+use crate::roots::Roots;
+
+fn parse_sound(
+	text: &str,
+	dir: Option<&Path>,
+	roots: &Roots,
+) -> Result<DirMeta, Box<dyn std::error::Error>> {
+	let meta = DirMeta::parse(text)?;
+	let mut findings = match dir {
+		Some(dir) => validate::check_in_directory(&meta, dir),
+		None => validate::check(&meta),
+	};
+	findings.extend(validate::check_roots(&meta, roots));
+	validate::require_sound(&findings)?;
+	Ok(meta)
+}
+
+fn write_draft(key: &str, text: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+	let path = std::env::temp_dir().join(format!("sf-{}-{}.toml", key, std::process::id()));
+	OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o600)
+		.open(&path)
+		.and_then(|mut file| file.write_all(text.as_bytes()))
+		.map_err(|error| format!("{}: {}", path.display(), error))?;
+	Ok(path)
+}
+
+// run by a shell, as git does, so that $EDITOR can include arguments
+fn open_editor(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+	let editor = std::env::var("EDITOR").ok()
+		.filter(|editor| !editor.trim().is_empty())
+		.unwrap_or_else(|| "vi".to_string());
+	let status = Command::new("sh")
+		.arg("-c")
+		.arg(format!("{} \"$@\"", editor))
+		.arg(&editor)
+		.arg(path)
+		.status()?;
+	if !status.success() {
+		return Err(format!("`{}` failed, so nothing was changed", editor).into());
+	}
+	Ok(())
+}
+
+// returns nothing if the text was left as it was
+fn revise(
+	draft: &Path,
+	before: &str,
+	dir: Option<&Path>,
+	roots: &Roots,
+) -> Result<Option<(DirMeta, String)>, Box<dyn std::error::Error>> {
+	loop {
+		open_editor(draft)?;
+		let after = std::fs::read_to_string(draft)?;
+		if before == after {
+			return Ok(None);
+		}
+		match parse_sound(&after, dir, roots) {
+			Ok(meta) => return Ok(Some((meta, after))),
+			Err(error) => eprintln!("{}", error),
+		}
+		if !prompt::is_interactive() || !prompt::confirm("fix in editor?")? {
+			return Err("the edit was discarded, so nothing was changed".into());
+		}
+	}
+}
 
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
-	client: &dyn EmbeddingClient,
+	context: Context,
 	key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	if !db.key_exists(key)? {
+	let Context { registry, db, locator, config } = context;
+	if !registry.contains(key) {
 		return Err(format!("key not found: {}", key).into());
 	}
+	registry.require_editable(key)?;
 
-	let dir_path = db.resolve_key(key)?
-		.ok_or_else(|| format!("no accessible location for {}", key))?;
-	let meta_path = DirMeta::find_meta_path(&dir_path, &config.meta_filenames)
-		.ok_or_else(|| format!("no metadata file found in {}", dir_path.display()))?;
-
-	let before = std::fs::read_to_string(&meta_path)?;
-	let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-
-	let meta = loop {
-		let status = Command::new(&editor)
-			.arg(&meta_path)
-			.status()?;
-		if !status.success() {
-			return Err("editor exited with non-zero status".into());
-		}
-
-		let after = std::fs::read_to_string(&meta_path)?;
-		if before == after {
+	let dir_path = locator.find_key(key);
+	let before = std::fs::read_to_string(registry.key_path(key))?;
+	let draft = write_draft(key, &before)?;
+	let revised = revise(&draft, &before, dir_path.as_deref(), &locator.roots);
+	let Ok(Some((meta, after))) = revised else {
+		let _ = std::fs::remove_file(&draft);
+		if revised?.is_none() {
 			eprintln!("no changes");
-			return Ok(());
 		}
-
-		match serde_json::from_str::<DirMeta>(&after) {
-			Ok(meta) => break meta,
-			Err(error) => {
-				eprintln!("invalid json after edit: {}", error);
-				if !prompt::confirm("fix in editor?")? {
-					std::fs::write(&meta_path, &before)?;
-					eprintln!("restored previous metadata");
-					return Ok(());
-				}
-			}
-		}
+		return Ok(());
 	};
-
-	db.update_directory(key, &meta)?;
+	registry.replace("edit", key, &before, &after)
+		.map_err(|error| format!("{}; your edit is kept at {}", error, draft.display()))?;
+	std::fs::remove_file(&draft)?;
+	db.upsert_directory(key, &meta)?;
 	eprintln!("updated metadata for {}", key);
 
+	let Some(dir_path) = dir_path else {
+		eprintln!("  not re-embedding: no accessible location for {}", key);
+		return Ok(());
+	};
 	let content = embed::gather_text(&dir_path, &meta);
 	let hash = embed::compute_content_hash(&content.text);
 	let state = db.get_embedding_state(key)?;
 	let identity = EmbeddingIdentity::from_config(config);
 
-	if !state.is_current(&hash, &identity) {
-		eprint!("  re-embedding...");
-		let embedding = client.embed(&content.text)?;
-		let bytes = embed::embedding_to_bytes(&embedding);
-		db.set_embedding(key, &bytes, &identity, &hash, content.has_docs)?;
-		eprintln!(" ok");
+	if state.is_current(&hash, &identity) {
+		return Ok(());
 	}
-
+	eprint!("  re-embedding...");
+	match embed::build_client(config).and_then(|client| client.embed(&content.text)) {
+		Ok(embedding) => {
+			let bytes = embed::embedding_to_bytes(&embedding);
+			db.set_embedding(key, &bytes, &identity, &hash, content.has_docs)?;
+			eprintln!(" ok");
+		}
+		Err(error) => eprintln!(" left for the next `sf sync`: {}", error),
+	}
 	Ok(())
 }

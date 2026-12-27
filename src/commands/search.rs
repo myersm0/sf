@@ -1,5 +1,5 @@
-use crate::config::AppConfig;
-use crate::db::Database;
+use crate::commands::Context;
+use crate::db::DirectoryFilter;
 use crate::embed::{self, EmbeddingClient, EmbeddingIdentity};
 use crate::picker::{self, PickerItem};
 
@@ -10,22 +10,40 @@ struct ScoredResult {
 	has_docs: bool,
 }
 
+fn pick(
+	context: Context,
+	items: &[PickerItem],
+	title: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+	if let Some(selected_key) = picker::run_picker(items, title) {
+		let dir_path = context.locator.find_key(&selected_key)
+			.ok_or_else(|| format!("no accessible location for {}", selected_key))?;
+		println!("{}", dir_path.display());
+		context.db.record_visit(&selected_key)?;
+	}
+	Ok(())
+}
+
+pub fn list(context: Context) -> Result<(), Box<dyn std::error::Error>> {
+	let items: Vec<PickerItem> = context.db.search_directories(&DirectoryFilter::default())?
+		.into_iter()
+		.map(|row| PickerItem { key: row.key, display: row.purpose, score: None })
+		.collect();
+	if items.is_empty() {
+		eprintln!("no directories yet; run `sf sync` if the registry has some");
+		return Ok(());
+	}
+	pick(context, &items, "list")
+}
+
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
+	context: Context,
 	client: Option<&dyn EmbeddingClient>,
 	query: Option<String>,
-	tags: Option<Vec<String>>,
-	author: Option<String>,
-	since: Option<String>,
-	source: Option<String>,
+	filter: &DirectoryFilter,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let candidates = db.search_directories(
-		author.as_deref(),
-		since.as_deref(),
-		source.as_deref(),
-		tags.as_deref(),
-	)?;
+	let Context { db, config, .. } = context;
+	let candidates = db.search_directories(filter)?;
 
 	if candidates.is_empty() {
 		eprintln!("no matching directories");
@@ -132,12 +150,5 @@ pub fn run(
 		eprintln!("  (!) = no docs; score may be unreliable");
 	}
 
-	if let Some(selected_key) = picker::run_picker(&items, "search") {
-		let dir_path = db.resolve_key(&selected_key)?
-			.ok_or_else(|| format!("no accessible location for {}", selected_key))?;
-		println!("{}", dir_path.display());
-		db.record_visit(&selected_key)?;
-	}
-
-	Ok(())
+	pick(context, &items, "search")
 }

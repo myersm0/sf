@@ -1,19 +1,30 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use crate::confine::{resolve_file, Resolved};
 use crate::meta::DirMeta;
 
-pub fn find_readme(dir: &Path) -> Option<PathBuf> {
-	let entries = std::fs::read_dir(dir).ok()?;
-	for entry in entries.flatten() {
-		let name = entry.file_name();
-		let lower = name.to_string_lossy().to_lowercase();
-		if lower == "readme.md" || lower == "readme" || lower == "readme.txt" {
-			return Some(entry.path());
+fn read_document(dir: &Path, name: &Path) -> Option<String> {
+	match resolve_file(dir, name) {
+		Resolved::Inside(path) => std::fs::read_to_string(path).ok(),
+		Resolved::Outside => {
+			eprintln!("  (not reading {}: it resolves outside {})", name.display(), dir.display());
+			None
 		}
+		Resolved::Absent => None,
 	}
-	None
+}
+
+pub fn read_readme(dir: &Path) -> Option<String> {
+	std::fs::read_dir(dir).ok()?
+		.flatten()
+		.map(|entry| entry.file_name())
+		.filter(|name| {
+			let lower = name.to_string_lossy().to_lowercase();
+			lower == "readme.md" || lower == "readme" || lower == "readme.txt"
+		})
+		.find_map(|name| read_document(dir, Path::new(&name)))
 }
 
 pub struct GatheredContent {
@@ -26,16 +37,13 @@ pub fn gather_text(dir: &Path, meta: &DirMeta) -> GatheredContent {
 	let mut has_docs = false;
 
 	if meta.index.is_empty() {
-		if let Some(readme) = find_readme(dir) {
-			if let Ok(contents) = std::fs::read_to_string(&readme) {
-				parts.push(contents);
-				has_docs = true;
-			}
+		if let Some(contents) = read_readme(dir) {
+			parts.push(contents);
+			has_docs = true;
 		}
 	} else {
 		for filename in &meta.index {
-			let file_path = dir.join(filename);
-			if let Ok(contents) = std::fs::read_to_string(&file_path) {
+			if let Some(contents) = read_document(dir, Path::new(filename)) {
 				parts.push(contents);
 				has_docs = true;
 			}

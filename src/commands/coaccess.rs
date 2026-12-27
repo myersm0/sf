@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::config::AppConfig;
-use crate::db::Database;
+use crate::commands::Context;
 use crate::picker::{self, PickerItem};
 
 struct CoAccessEdge {
@@ -83,11 +82,11 @@ fn compute_npmi(visits: &[String], target: &str, window_size: usize) -> Vec<CoAc
 }
 
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
+	context: Context,
 	key: &str,
 	number: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	let Context { db, locator, config, .. } = context;
 	let visits = db.get_visits()?;
 	let edges = compute_npmi(&visits, key, config.coaccess_window);
 
@@ -96,8 +95,7 @@ pub fn run(
 		return Ok(());
 	}
 
-	let limited: Vec<&CoAccessEdge> = edges.iter().take(number).collect();
-	let items: Vec<PickerItem> = limited.iter()
+	let items: Vec<PickerItem> = edges.iter()
 		.filter_map(|edge| {
 			let purpose = db.get_directory(&edge.neighbor).ok()??.purpose;
 			Some(PickerItem {
@@ -106,10 +104,11 @@ pub fn run(
 				score: Some(edge.score as f32),
 			})
 		})
+		.take(number)
 		.collect();
 
 	if let Some(selected_key) = picker::run_picker(&items, "coaccess (npmi)") {
-		let dir_path = db.resolve_key(&selected_key)?
+		let dir_path = locator.find_key(&selected_key)
 			.ok_or_else(|| format!("no accessible location for {}", selected_key))?;
 		println!("{}", dir_path.display());
 		db.record_visit(&selected_key)?;

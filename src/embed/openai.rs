@@ -47,6 +47,13 @@ pub struct OpenAiClient {
 	cached_token: RefCell<Option<CachedToken>>,
 }
 
+fn require_https(setting: &str, url: &str) -> Result<(), String> {
+	if !url.starts_with("https://") {
+		return Err(format!("{} must use https: {}", setting, url));
+	}
+	Ok(())
+}
+
 impl OpenAiClient {
 	pub fn from_config(config: &AppConfig) -> Result<Self, Box<dyn std::error::Error>> {
 		let client_id = std::env::var("SF_OAUTH2_CLIENT_ID")
@@ -54,9 +61,8 @@ impl OpenAiClient {
 		let client_secret = std::env::var("SF_OAUTH2_CLIENT_SECRET")
 			.map_err(|_| "SF_OAUTH2_CLIENT_SECRET env var not set")?;
 		let token_url = &config.openai.oauth2_token_url;
-		if !token_url.starts_with("https://") {
-			return Err(format!("oauth2_token_url must use https: {}", token_url).into());
-		}
+		require_https("oauth2_token_url", token_url)?;
+		require_https("url under [openai]", &config.openai.url)?;
 		let agent = AgentBuilder::new()
 			.timeout_connect(Duration::from_secs(5))
 			.timeout(Duration::from_secs(config.openai.timeout_seconds))

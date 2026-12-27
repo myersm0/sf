@@ -1,30 +1,43 @@
-use crate::db::Database;
+use crate::registry::Registry;
+use crate::roots::Locator;
 
-pub fn run(db: &Database, key: &str) -> Result<(), Box<dyn std::error::Error>> {
-	let row = db.get_directory(key)?
-		.ok_or_else(|| format!("key not found: {}", key))?;
-	let locations = db.get_locations(key)?;
-	let tags = row.tags();
+fn describe_root(locator: &Locator, name: &str) -> String {
+	match (locator.roots.get(name), locator.connected().get(name)) {
+		(None, _) => format!("{} (unknown root)", name),
+		(Some(root), _) if root.retired.is_some() => format!("{} (retired)", name),
+		(Some(_), None) => format!("{} (not connected)", name),
+		(Some(_), Some(_)) => name.to_string(),
+	}
+}
 
-	eprintln!("  key:      {}", row.key);
-	eprintln!("  created:  {}", row.created);
-	eprintln!("  purpose:  {}", row.purpose);
-	eprintln!("  author:   {}", row.author);
-	if !tags.is_empty() {
-		eprintln!("  tags:     {}", tags.join(", "));
+pub fn run(
+	registry: &Registry,
+	locator: &Locator,
+	key: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+	let meta = registry.load(key)?;
+
+	eprintln!("  key:      {}", key);
+	eprintln!("  purpose:  {}", meta.purpose);
+	if let Some(status) = &meta.status {
+		eprintln!("  status:   {}", status);
 	}
-	if let Some(source_name) = &row.source_name {
-		eprintln!("  source:   {}", source_name);
+	if !meta.tags.is_empty() {
+		eprintln!("  tags:     {}", meta.tags.join(", "));
 	}
-	if !locations.is_empty() {
-		eprintln!("  locations:");
-		for location in &locations {
-			eprintln!("    - {}", location);
-		}
+	eprintln!("  created:  {} by {}", meta.created.at, meta.created.by);
+	if let Some(from) = &meta.created.from {
+		eprintln!("  from:     {}", from);
 	}
-	let count = locations.len();
-	if count < 2 {
-		eprintln!("  warning: only {} backup location(s)", count);
+	let primary = meta.primary.as_deref()
+		.map_or("none recorded".to_string(), |name| describe_root(locator, name));
+	let replicas: Vec<String> = meta.replicas.iter()
+		.map(|name| describe_root(locator, name))
+		.collect();
+	eprintln!("  primary:  {}", primary);
+	eprintln!("  replicas: {}", if replicas.is_empty() { "none".to_string() } else { replicas.join(", ") });
+	if let Some(path) = locator.find_key(key) {
+		eprintln!("  path:     {}", path.display());
 	}
 
 	Ok(())

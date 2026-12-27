@@ -1,239 +1,205 @@
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
 
-use crate::config::AppConfig;
-use crate::db::Database;
-use crate::keys;
+use jiff::Timestamp;
 
-fn scan_hex_dirs(root: &Path) -> Vec<String> {
-	let mut found = Vec::new();
-	let entries = match std::fs::read_dir(root) {
-		Ok(e) => e,
-		Err(_) => return found,
+use crate::backup::{self, Backups};
+use crate::commands::{print_section, report_unfinished, select_roots, Context};
+use crate::registry::{Registry, Role};
+use crate::roots;
+
+// how current the backups on a root are, taking only registered keys into account
+fn summarize(
+	registry: &Registry,
+	name: &str,
+	backups: &Backups,
+	now: Timestamp,
+) -> String {
+	let mut known: Vec<(&String, &Timestamp)> = backups.iter()
+		.filter(|(key, _)| registry.contains(key))
+		.collect();
+	known.sort_by_key(|(_, time)| **time);
+	let (Some((stalest, oldest)), Some((_, newest))) = (known.first(), known.last()) else {
+		return format!("{}: none", name);
 	};
-	for entry in entries.flatten() {
-		if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-			continue;
-		}
-		let name = entry.file_name().to_string_lossy().to_string();
-		if keys::is_valid(&name) {
-			found.push(name);
-		}
-	}
-	found
-}
-
-struct LocationPresence {
-	present_mounts: Vec<String>,
-	missing_mounts: Vec<String>,
-	unmounted_mounts: Vec<String>,
-}
-
-fn assess_presence(key: &str, mounts: &[String]) -> LocationPresence {
-	let mut presence = LocationPresence {
-		present_mounts: Vec::new(),
-		missing_mounts: Vec::new(),
-		unmounted_mounts: Vec::new(),
+	let unrecorded = known.iter()
+		.filter(|(key, _)| {
+			registry.load(key).is_ok_and(|meta| meta.locations().all(|known| known != name))
+		})
+		.count();
+	let note = match unrecorded {
+		0 => String::new(),
+		_ => format!("; {} not recorded yet (`sf push` will do that)", unrecorded),
 	};
-	for mount in mounts {
-		let root = Path::new(mount.as_str());
-		if !root.exists() {
-			presence.unmounted_mounts.push(mount.clone());
-		} else if root.join(key).exists() {
-			presence.present_mounts.push(mount.clone());
-		} else {
-			presence.missing_mounts.push(mount.clone());
-		}
-	}
-	presence
+	format!(
+		"{}: {} backed up; newest {} ago, oldest {} ago ({}){}",
+		name,
+		known.len(),
+		backup::describe_age(**newest, now),
+		backup::describe_age(**oldest, now),
+		stalest,
+		note,
+	)
 }
 
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
-	mount_path: Option<PathBuf>,
+	context: Context,
+	name: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let scan_roots: Vec<PathBuf> = match mount_path {
-		Some(p) => vec![p],
-		None => {
-			let mut roots = vec![config.contents_path.clone()];
-			roots.extend(config.backup_locations.iter().cloned());
-			roots
-		}
-	};
-
-	let registered_keys: HashSet<String> = db.get_all_keys()?.into_iter().collect();
-	let all_locations = db.get_all_locations()?;
-	let mut locations_per_key: HashMap<String, Vec<String>> = HashMap::new();
-	for (key, mount) in &all_locations {
-		locations_per_key.entry(key.clone()).or_default().push(mount.clone());
+	let Context { registry, locator, config, .. } = context;
+	let selected = select_roots(locator, name)?;
+	let contents_root = locator.name_at(&locator.contents_path)?;
+	if contents_root.is_none() {
+		eprintln!("  {}\n", locator.explain_unknown(&locator.contents_path));
 	}
 
-	let mut disk_presence: HashMap<String, Vec<PathBuf>> = HashMap::new();
-	let mut scanned_roots = Vec::new();
-	let mut skipped_roots = Vec::new();
+	report_unfinished(registry)?;
 
-	for root in &scan_roots {
-		if !root.exists() {
-			skipped_roots.push(root.clone());
-			continue;
+	let mut found = Vec::new();
+	let mut strays = Vec::new();
+	let mut renamed = Vec::new();
+	let mut unmarked = Vec::new();
+	let mut unreadable = Vec::new();
+	let mut others = Vec::new();
+	for (name, path) in &selected {
+		let scan = roots::scan(path)?;
+		for key in scan.present {
+			if registry.contains(&key) {
+				found.push((key, name.clone()));
+			} else {
+				strays.push(format!("{} on {}", key, name));
+			}
 		}
-		let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-		scanned_roots.push(root.clone());
-		let keys_on_disk = scan_hex_dirs(&root);
-		for key in keys_on_disk {
-			disk_presence.entry(key).or_default().push(root.clone());
+		renamed.extend(scan.renamed.iter()
+			.map(|(key, directory)| format!("{} at {}", key, path.join(directory).display())));
+		let (copies, unregistered): (Vec<_>, Vec<_>) = scan.unmarked.into_iter()
+			.partition(|key| registry.contains(key));
+		unmarked.extend(copies.iter().map(|key| format!("{} on {}", key, name)));
+		if !unregistered.is_empty() {
+			others.push(format!("{} on {}", unregistered.len(), name));
 		}
+		unreadable.extend(scan.unreadable);
 	}
+	let recording = registry.record_found("audit", &found, contents_root);
+	let recorded: Vec<String> = recording.iter().flatten()
+		.map(|(key, name, role)| match role {
+			Role::Primary => format!("{} has its primary on {}", key, name),
+			Role::Replica => format!("{} has a replica on {}", key, name),
+		})
+		.collect();
 
-	if !skipped_roots.is_empty() {
-		eprintln!("  unmounted/missing:");
-		for root in &skipped_roots {
-			eprintln!("    {}", root.display());
-		}
-		eprintln!();
-	}
-
-	let mut strays: Vec<(String, PathBuf)> = Vec::new();
-	for (key, roots) in &disk_presence {
-		if !registered_keys.contains(key) {
-			for root in roots {
-				strays.push((key.clone(), root.clone()));
+	let mut listings: BTreeMap<&str, Backups> = BTreeMap::new();
+	let mut unlisted: BTreeMap<&str, String> = BTreeMap::new();
+	if let Some(command) = &config.backup.list {
+		for (name, path) in selected.iter().filter(|(_, path)| **path != locator.contents_path) {
+			match backup::list(command, path) {
+				Ok(backups) => { listings.insert(name, backups); }
+				Err(reason) => { unlisted.insert(name, reason); }
 			}
 		}
 	}
 
-	let mut newly_registered = Vec::new();
-	for (key, roots) in &disk_presence {
-		if registered_keys.contains(key) {
-			for root in roots {
-				let mount_str = root.to_string_lossy().to_string();
-				let existing = locations_per_key.get(key).cloned().unwrap_or_default();
-				if !existing.contains(&mount_str) {
-					db.add_location(key, &mount_str)?;
-					newly_registered.push((key.clone(), mount_str));
-				}
+	let marked: HashSet<(&str, &str)> = found.iter()
+		.map(|(key, name)| (key.as_str(), name.as_str()))
+		.collect();
+	let mut faulty = Vec::new();
+	let mut without_primary = Vec::new();
+	let mut missing = Vec::new();
+	let mut underprotected = Vec::new();
+	let mut out_of_reach = 0;
+	let keys = registry.keys()?;
+	for key in &keys {
+		let meta = match registry.load(key) {
+			Ok(meta) => meta,
+			Err(error) => {
+				faulty.push(error.to_string());
+				continue;
+			}
+		};
+		if meta.primary.is_none() {
+			without_primary.push(format!("{}: {}", key, meta.purpose));
+		}
+
+		let mut copies = 0;
+		let mut is_reachable = false;
+		for name in meta.locations() {
+			let Some(root) = locator.roots.get(name) else {
+				faulty.push(format!("{} names an unknown root, {}", key, name));
+				continue;
+			};
+			if root.retired.is_some() {
+				continue;
+			}
+			let scanned = selected.get(name);
+			let is_replica = meta.primary.as_deref() != Some(name);
+			let is_backed_up = is_replica
+				&& listings.get(name).is_some_and(|backups| backups.contains_key(key));
+			let is_taken_on_trust = scanned.is_none()
+				|| (is_replica && unlisted.contains_key(name));
+			let is_copy = is_backed_up || is_taken_on_trust || marked.contains(&(key, name));
+			if !is_copy && scanned.is_some_and(|path| !path.join(key).is_dir()) {
+				missing.push(format!("{} is not on {}", key, name));
+				continue;
+			}
+			is_reachable |= locator.connected().contains_key(name);
+			if is_copy {
+				copies += 1;
 			}
 		}
-	}
-
-	let mut lost: Vec<String> = Vec::new();
-	let mut unreachable: Vec<(String, LocationPresence)> = Vec::new();
-	let mut missing_copies: Vec<(String, Vec<String>)> = Vec::new();
-	let mut underprotected: Vec<(String, usize)> = Vec::new();
-	for key in &registered_keys {
-		let registered_locations = locations_per_key.get(key).cloned().unwrap_or_default();
-		let total_known = registered_locations.len();
-		if total_known == 0 {
-			lost.push(key.clone());
-			continue;
+		if copies < 2 {
+			underprotected.push(format!("{}: {}", key, meta.purpose));
 		}
-
-		let presence = assess_presence(key, &registered_locations);
-		if presence.present_mounts.is_empty() {
-			unreachable.push((key.clone(), presence));
-		} else if !presence.missing_mounts.is_empty() {
-			missing_copies.push((key.clone(), presence.missing_mounts.clone()));
-		}
-
-		if total_known < 2 {
-			underprotected.push((key.clone(), total_known));
+		if !is_reachable && meta.locations().next().is_some() {
+			out_of_reach += 1;
 		}
 	}
 
-	lost.sort();
-	unreachable.sort_by(|a, b| a.0.cmp(&b.0));
-	missing_copies.sort_by(|a, b| a.0.cmp(&b.0));
-	underprotected.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-
-	let mut found_issues = false;
-
-	if !lost.is_empty() {
-		found_issues = true;
-		eprintln!("  lost (no known locations):");
-		for key in &lost {
-			let purpose = db.get_directory(key)?
-				.map(|r| r.purpose)
-				.unwrap_or_default();
-			eprintln!("    {}: {}", key, purpose);
-		}
-		eprintln!();
-	}
-
-	if !unreachable.is_empty() {
-		found_issues = true;
-		eprintln!("  unreachable (0 of registered locations reachable right now):");
-		for (key, presence) in &unreachable {
-			let purpose = db.get_directory(key)?
-				.map(|r| r.purpose)
-				.unwrap_or_default();
-			let mut states = Vec::new();
-			if !presence.unmounted_mounts.is_empty() {
-				states.push(format!("{} unmounted", presence.unmounted_mounts.len()));
-			}
-			if !presence.missing_mounts.is_empty() {
-				states.push(format!("{} missing", presence.missing_mounts.len()));
-			}
-			eprintln!("    {}: {} ({})", key, purpose, states.join(", "));
-		}
-		eprintln!();
-	}
-
-	if !missing_copies.is_empty() {
-		found_issues = true;
-		eprintln!("  missing copies (registered but absent from a mounted root):");
-		for (key, mounts) in &missing_copies {
-			for mount in mounts {
-				eprintln!("    {} not at {}", key, mount);
-			}
-		}
-		eprintln!();
-	}
-
-	if !underprotected.is_empty() {
-		found_issues = true;
-		eprintln!("  underprotected (fewer than 2 locations):");
-		for (key, count) in &underprotected {
-			let purpose = db.get_directory(key)?
-				.map(|r| r.purpose)
-				.unwrap_or_default();
-			eprintln!("    {}: {} ({} location{})", key, purpose, count, if *count == 1 { "" } else { "s" });
-		}
-		eprintln!();
-	}
-
-	if !strays.is_empty() {
-		found_issues = true;
-		eprintln!("  strays (on disk but not registered):");
-		for (key, root) in &strays {
-			eprintln!("    {} at {}", key, root.display());
-		}
-		eprintln!();
-	}
-
-	if !newly_registered.is_empty() {
-		eprintln!("  newly registered locations:");
-		for (key, mount) in &newly_registered {
-			eprintln!("    {} -> {}", key, mount);
-		}
-		eprintln!();
-	}
+	let not_connected: Vec<String> = locator.roots.iter()
+		.filter(|(name, root)| root.retired.is_none() && !locator.connected().contains_key(*name))
+		.map(|(name, _)| name.clone())
+		.collect();
+	let now = Timestamp::now();
+	let backups: Vec<String> = listings.iter()
+		.map(|(name, backups)| summarize(registry, name, backups, now))
+		.collect();
+	let unlisted: Vec<String> = unlisted.iter()
+		.map(|(name, reason)| format!("{}: {}", name, reason))
+		.collect();
+	print_section("not connected", &not_connected);
+	print_section("backups", &backups);
+	print_section("backups that could not be listed (taken on trust)", &unlisted);
+	print_section("newly recorded", &recorded);
+	print_section("faulty metadata", &faulty);
+	print_section("without a primary", &without_primary);
+	print_section("missing (recorded, but not there)", &missing);
+	print_section("underprotected (fewer than 2 copies)", &underprotected);
+	print_section("strays (marked with a key that isn't in the registry)", &strays);
+	print_section("renamed outside sf (rename back to the key)", &renamed);
+	print_section("unmarked (named with a registered key, but without a marker)", &unmarked);
+	print_section("unreadable markers", &unreadable);
+	print_section("other keyed directories, neither marked nor registered", &others);
 
 	eprintln!(
-		"audit: {} registered, {} scanned, {} lost, {} unreachable, {} missing copies, {} underprotected, {} strays, {} new locations",
-		registered_keys.len(),
-		scanned_roots.len(),
-		lost.len(),
-		unreachable.len(),
-		missing_copies.len(),
+		"audit: {} registered, {} root{} scanned, {} newly recorded, {} out of reach, {} without a primary, {} missing, {} underprotected, {} strays, {} renamed, {} unmarked",
+		keys.len(),
+		selected.len(),
+		if selected.len() == 1 { "" } else { "s" },
+		recorded.len(),
+		out_of_reach,
+		without_primary.len(),
+		missing.len(),
 		underprotected.len(),
 		strays.len(),
-		newly_registered.len(),
+		renamed.len(),
+		unmarked.len(),
 	);
-
-	if !found_issues && newly_registered.is_empty() {
+	let has_issues = [
+		&faulty, &without_primary, &missing, &underprotected, &strays, &renamed, &unmarked,
+		&unreadable, &unlisted,
+	].iter().any(|lines| !lines.is_empty());
+	if !has_issues && contents_root.is_some() && recording.is_ok() {
 		eprintln!("  all clear");
 	}
-
-	Ok(())
+	recording
+		.map(|_| ())
+		.map_err(|error| format!("could not record the copies found: {}", error).into())
 }

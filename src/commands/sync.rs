@@ -1,15 +1,31 @@
-use crate::config::AppConfig;
+use crate::commands::{report_unfinished, Context};
 use crate::db::Database;
 use crate::embed::{self, EmbeddingClient, EmbeddingIdentity};
-use crate::meta::DirMeta;
+use crate::meta::validate;
+use crate::registry::Registry;
+
+fn forget_unregistered(
+	registry: &Registry,
+	db: &Database,
+) -> Result<(), Box<dyn std::error::Error>> {
+	for row in db.get_all_directories()? {
+		if !registry.contains(&row.key) {
+			db.remove_directory(&row.key)?;
+			eprintln!("  forget {}: no longer in the registry", row.key);
+		}
+	}
+	Ok(())
+}
 
 pub fn run(
-	db: &Database,
-	config: &AppConfig,
+	context: Context,
 	client: &dyn EmbeddingClient,
 	force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let rows = db.get_all_directories()?;
+	let Context { registry, db, locator, config } = context;
+	report_unfinished(registry)?;
+	forget_unregistered(registry, db)?;
+
 	let identity = EmbeddingIdentity::from_config(config);
 
 	let mut updated = 0;
@@ -18,57 +34,65 @@ pub fn run(
 	let mut reconciled = 0;
 	let mut no_docs = Vec::new();
 
-	for row in &rows {
-		let dir_path = match db.resolve_key(&row.key)? {
-			Some(p) => p,
-			None => {
-				eprintln!("  skip {}: no accessible location", row.key);
-				skipped += 1;
-				continue;
-			}
-		};
-
-		let meta = match DirMeta::load(&dir_path, &config.meta_filenames) {
-			Ok(m) => m,
-			Err(e) => {
-				eprintln!("  skip {}: {}", row.key, e);
+	for key in &registry.keys()? {
+		let meta = match registry.load(key) {
+			Ok(meta) => meta,
+			Err(error) => {
+				eprintln!("  skip {}: {}", key, error);
 				errors += 1;
 				continue;
 			}
 		};
+		if validate::has_errors(&validate::check(&meta)) {
+			eprintln!("  skip {}: metadata has errors; see `sf validate {}`", key, key);
+			errors += 1;
+			continue;
+		}
 
-		if !row.mirrors(&meta) {
-			db.update_directory(&row.key, &meta)?;
-			eprintln!("  reconcile {}: metadata changed on disk", row.key);
+		let row = db.get_directory(key)?;
+		if !row.as_ref().is_some_and(|row| row.mirrors(&meta)) {
+			db.upsert_directory(key, &meta)?;
+			eprintln!("  reconcile {}: metadata changed in the registry", key);
 			reconciled += 1;
+		}
+
+		let Some(dir_path) = locator.find_key(key) else {
+			eprintln!("  skip {}: no accessible location", key);
+			skipped += 1;
+			continue;
+		};
+		if validate::has_errors(&validate::check_in_directory(&meta, &dir_path)) {
+			eprintln!("  skip {}: metadata has errors; see `sf validate {}`", key, key);
+			errors += 1;
+			continue;
 		}
 
 		let content = embed::gather_text(&dir_path, &meta);
 		let hash = embed::compute_content_hash(&content.text);
 
 		if !content.has_docs {
-			no_docs.push(row.key.clone());
-			if row.has_docs {
-				db.set_has_docs(&row.key, false)?;
+			no_docs.push(key.clone());
+			if row.is_some_and(|row| row.has_docs) {
+				db.set_has_docs(key, false)?;
 			}
 			if !force && config.warn_no_docs {
-				eprintln!("  skip {}: no docs (use --force to embed anyway)", row.key);
+				eprintln!("  skip {}: no docs (use --force to embed anyway)", key);
 				skipped += 1;
 				continue;
 			}
 		}
 
-		let state = db.get_embedding_state(&row.key)?;
+		let state = db.get_embedding_state(key)?;
 		if state.is_current(&hash, &identity) {
 			skipped += 1;
 			continue;
 		}
 
-		eprint!("  embed {} ({} chars)...", row.key, content.text.len());
+		eprint!("  embed {} ({} chars)...", key, content.text.len());
 		match client.embed(&content.text) {
 			Ok(embedding) => {
 				let bytes = embed::embedding_to_bytes(&embedding);
-				db.set_embedding(&row.key, &bytes, &identity, &hash, content.has_docs)?;
+				db.set_embedding(key, &bytes, &identity, &hash, content.has_docs)?;
 				eprintln!(" ok");
 				updated += 1;
 			}

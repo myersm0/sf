@@ -91,7 +91,7 @@ fn read_selection(tty: &std::fs::File, count: usize, stderr: &mut io::Stderr) ->
 		let ch = byte[0] as char;
 
 		match ch {
-			'q' | 'Q' | '\x1b' => {
+			'q' | 'Q' | '\x1b' | '\x03' => {
 				writeln!(stderr).ok();
 				return None;
 			}
@@ -141,7 +141,7 @@ fn set_raw_mode(fd: i32) -> Option<libc::termios> {
 			return None;
 		}
 		let mut raw = orig;
-		raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+		raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
 		raw.c_cc[libc::VMIN] = 1;
 		raw.c_cc[libc::VTIME] = 0;
 		if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
