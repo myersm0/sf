@@ -9,9 +9,9 @@ Inspired by my days as a cyclist in San Francisco.
 ## Core principles
 Every directory you make with this scheme is named with a stable, meaningless hex _key_ and lives at a single level. There's no hierarchy to organize or reorganize. Meaning lives in metadata, in the documentation you write, and in co-access patterns: how you move around the directories as you work. This creates much richer relationships than you could ever capture in names or in fixed hierarchical relationships, both of which are brittle and limited in expressiveness.
 
-Directories can associate freely with any number of topics, projects, or contexts, rather than being forced into a single parent. Because keys are permanent, every reference to a directory — in scripts, notes, other projects — remains valid forever. Your projects may change unpredictably over time but your directory structures remain stable.
+Directories in this scheme can associate freely with any number of topics, projects, or contexts, rather than being forced into a single parent. Because keys are permanent, every reference to a directory (e.g. in scripts, notes, other projects) remains valid. Your projects may change unpredictably over time but your directory structures remain stable.
 
-The system rewards good documentation habits: the richer your READMEs and metadata, the better your search results and the semantic relationships that will be discovered. 
+The system rewards good documentation habits: the better your READMEs and metadata, the better your search results and the semantic relationships that will be discovered.
 
 ## Installation
 ```bash
@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/myersm0/sf/main/install.sh | sh
 
 This detects your platform, downloads the latest precompiled binary, checks it against the published checksum, and installs it to ~/.local/bin with shell functions in ~/.local/share/sf/. It then prints the lines to add to your shell profile.
 
-Embeddings are computed by a configurable backend. The default is [ollama](https://ollama.com/) running locally; an OpenAI-compatible HTTP backend is also available for machines where ollama isn't an option (see Embedding backends below). For the default, install ollama and pull an embedding model such as `qwen3-embedding` (or another model of your choice):
+Embeddings are computed by a configurable backend. The default is [ollama](https://ollama.com/) running locally; an OpenAI-compatible HTTP backend is also available (see [Embedding backends](#Embedding backents) below). For the default, install ollama and pull an embedding model such as `qwen3-embedding`:
 ```bash
 ollama pull qwen3-embedding
 ```
@@ -32,7 +32,7 @@ export PATH="$HOME/.local/bin:$PATH"  # if not already there
 source "$HOME/.local/share/sf/sf.sh"
 ```
 
-The source line loads wrapper functions so that sf list, sf search and sf coaccess actually cd into the selected directory rather than just printing its path.
+The source line loads wrapper functions so that `sf list`, `sf search` and `sf coaccess` can actually cd into the selected directory rather than just printing its path.
 
 ## How it works
 
@@ -56,7 +56,7 @@ All managed directories live at a single level under a root (default `~/contents
     └── ...
 ```
 
-The `.sf` file is a marker that says which key the directory belongs to, so that it can still be identified if it's copied or renamed outside sf. sf writes it once and never changes it. If the directory is a git repository, the marker shows up there as untracked. To have git ignore it in all your repositories, add `/.sf` to your global ignore file, which is `~/.config/git/ignore` unless `core.excludesFile` says otherwise. Don't commit it to a repository that others clone, since `sf clone` refuses one that brings its own marker.
+The `.sf` file is a marker that says which key the directory belongs to, so that it can still be identified if it's copied or renamed outside sf. sf writes it once and never changes it. If the directory is a git repository, the `.sf` file will show up there as untracked. To have git ignore it in all your repositories, add `/.sf` to your global ignore file, which you can typically find at `~/.config/git/ignore`. (`sf clone` will not overwrite a `.sf` file that already exists, so it will fail in that case.)
 
 Everything else sf knows about a directory is in the registry. This is a git repository, and is itself a keyed directory in the contents root, with its own marker and metadata, so you can search for it and `cd` to it like any other. Each key has a file there, `keys/<key>.toml`:
 
@@ -76,7 +76,7 @@ from = "sf"
 
 `schema` is the version of this format. `created.at` is a time with its offset, or a plain date if that's all that is known. `created.by` is who made the directory. `created.from` is what the directory was called before `sf import` or `sf clone` renamed it to a key; it is omitted if there was no such name. It is provenance, not an address: it is never used to locate anything, and it is not made unique.
 
-`primary` and `replicas` name the roots that hold a copy of the directory. sf fills these in itself; see Backup tracking below.
+`primary` and `replicas` name the roots that contain a copy of the directory. sf fills these in itself; see [Backup tracking](#Backup tracking) below.
 
 An optional `status` says where the work stands: `active`, `done` or `abandoned`. A directory without one counts as active.
 
@@ -179,7 +179,7 @@ If a root has lost its `.sf-root` file, or its directories were restored to anot
 
 Each directory has one **primary**, the copy you work in, and any number of **replicas**. You don't maintain these lists. `sf new`, `sf import` and `sf clone` record the primary. `sf push` records a replica for each backup it makes, and `sf audit` and `sf roots add` record one wherever they find a copy, that is, a directory whose marker carries the key.
 
-`sf audit` looks through every connected root, or just the one you name, records any new copies in a single commit, and reports:
+`sf audit` looks through every connected root, or just the one you specify, records any new copies in a single commit, and reports:
 
 - **not connected**: roots it couldn't look at. Their copies are assumed to be there still.
 - **backups**: for each root, how many directories are backed up there, and the age of the newest and the oldest backup, counting only the latest one of each directory.
@@ -215,7 +215,7 @@ This keeps one repository on each drive, which you create once per drive:
 restic --insecure-no-password -r /Volumes/Samsung/restic init
 ```
 
-It has no password, on the assumption that the drive itself is encrypted. To use one, leave out `--insecure-no-password` everywhere and set `RESTIC_PASSWORD_FILE` or `RESTIC_PASSWORD_COMMAND`. `--exclude-caches` leaves out the contents of any directory tagged as a cache, that is, holding a valid [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo's `target` or `.pytest_cache`. `--group-by tags` lets restic recognize unchanged files even if the computer's name or the directory's path has changed.
+This is just a simple example; typically, you'd want to use a password. To use one, leave out `--insecure-no-password` everywhere and set `RESTIC_PASSWORD_FILE` or `RESTIC_PASSWORD_COMMAND`. `--exclude-caches` leaves out the contents of any directory tagged as a cache, that is, holding a valid [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo's `target` or `.pytest_cache`. `--group-by tags` lets restic recognize unchanged files even if the computer's name or the directory's path has changed.
 
 Restoring is done with restic too:
 
